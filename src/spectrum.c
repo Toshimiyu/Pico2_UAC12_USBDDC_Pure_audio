@@ -25,7 +25,7 @@
 // Band level calculation method (applied when coefficients are computed at startup).
 //   1: Average the power of bins in each band (noise and music signals appear flat across frequency).
 //   0: Sum the power of bins in each band (sine and square-wave test signals display correctly regardless of band width).
-#define SPECTRUM_BAND_AVERAGE 0
+#define SPECTRUM_BAND_AVERAGE 1
 
 typedef enum { BUFFER_FREE, BUFFER_FILLING, BUFFER_READY, BUFFER_PROCESSING } buffer_state_t;
 static float capture[CAPTURE_BUFFERS][2][FFT_LEN];
@@ -55,6 +55,7 @@ static uint16_t low_goertzel_pos;
 static uint16_t low_goertzel_window_len;
 static uint8_t low_goertzel_window_stride;
 static uint8_t low_goertzel_bin_count;
+static uint8_t low_goertzel_band_bin_count[LOW_BAND_COUNT];
 static bool low_goertzel_enabled;
 
 // ---------------------------------------------------------------------------
@@ -235,6 +236,7 @@ if (low_goertzel_enabled) {
     const float normalization_power = normalization * normalization;
     const float bin_hz = (float)sample_rate / (float)low_goertzel_window_len;
     low_goertzel_bin_count = 0;
+    memset(low_goertzel_band_bin_count, 0, sizeof(low_goertzel_band_bin_count));
     for (uint16_t bin = 1; bin < low_goertzel_window_len / 2; ++bin) {
         const float frequency = (float)bin * bin_hz;
         if (frequency >= band_edges[LOW_BAND_COUNT]) break;
@@ -247,6 +249,7 @@ if (low_goertzel_enabled) {
         low_goertzel_coeff[index] = 2.0f * cosf(omega);
         low_goertzel_gain[index] = normalization_power * a * a;
         low_goertzel_band[index] = band;
+        low_goertzel_band_bin_count[band]++;
     }
 }
 return;
@@ -279,6 +282,10 @@ for (uint8_t channel = 0; channel < 2; ++channel) {
         low_goertzel_q2[channel][bin] = 0.0f;
     }
     for (uint8_t band = 0; band < LOW_BAND_COUNT; ++band) {
+#if SPECTRUM_BAND_AVERAGE
+        if (low_goertzel_band_bin_count[band] > 0)
+            band_power[band] /= (float)low_goertzel_band_bin_count[band];
+#endif
         low_goertzel_levels[channel][band] = power_to_level(band_power[band]);
     }
 }
@@ -402,6 +409,7 @@ return (uint32_t)(
     sizeof(capture) + sizeof(state) + sizeof(ready_index) + sizeof(fill_index) +
     sizeof(capture_pos) + sizeof(window) + sizeof(fft_input) + sizeof(fft_output) +
     sizeof(low_goertzel_coeff) + sizeof(low_goertzel_gain) + sizeof(low_goertzel_band) +
+    sizeof(low_goertzel_band_bin_count) +
     sizeof(low_goertzel_q1) + sizeof(low_goertzel_q2) + sizeof(low_goertzel_levels) +
     sizeof(low_goertzel_window) + sizeof(low_goertzel_pos) + sizeof(low_goertzel_window_len) +
     sizeof(low_goertzel_window_stride) + sizeof(low_goertzel_bin_count) +

@@ -96,7 +96,7 @@
 
 // Audio ring capacity in stereo frames. 4096 frames provides about 21.3 ms of
 // buffering at 192 kHz; the feedback target follows at 50% capacity.
-#define SIZE_AUDIO_RING_FRAMES (4096)
+#define SIZE_AUDIO_RING_FRAMES (8192)
 #define TARGET_PREFILL_MS 6
 
 // Legacy start threshold for draining queued audio in non-buffering states.

@@ -39,8 +39,11 @@ _Static_assert((AUDIO_FREQ_MAX * DMA_START_FADE_MS + 999u) / 1000u <= 65535u,
 
 static uint32_t __attribute__((section(".dma_sram_bank7")))
     dma_tx_buffers[DEPTH_DMA_TX_BUFFER][SIZE_DMA_TX_BUF];
+static uint32_t __attribute__((section(".dma_sram_bank7")))
+    dma_fadeout_buffers[DEPTH_DMA_TX_BUFFER]
+        [(DMA_EMPTY_FADE_MAX_FRAMES + DMA_SILENCE_FRAMES) * 2u];
 
-_Static_assert(sizeof(dma_tx_buffers) <= DMA_TX_SRAM_BANK_BYTES,
+_Static_assert(sizeof(dma_tx_buffers) + sizeof(dma_fadeout_buffers) <= DMA_TX_SRAM_BANK_BYTES,
                "DMA buffers exceed SRAM bank 7");
 
 static int dma_ch;
@@ -60,17 +63,31 @@ static volatile uint32_t dma_restart_since_us;
 static idle_clock_timer_t dma_idle_timer;
 static bool dma_idle_silence_started;
 static uint32_t dma_idle_silence_since_us;
-static uint32_t dma_silence[(DMA_EMPTY_FADE_MAX_FRAMES + DMA_SILENCE_FRAMES) * 2u];
+// BSS-zeroed SRAM buffer for startup and steady-state silence DMA transfers.
+// Keeping this separate avoids clearing the fade-out scratch buffer in the IRQ.
+static uint32_t dma_zero[DMA_SILENCE_FRAMES * 2u];
+static uint32_t dma_fadeout_words[DEPTH_DMA_TX_BUFFER];
 static volatile bool dma_was_silence = true;
 static volatile bool dma_fade_out_in_flight;
+static volatile bool dma_fade_slot_reserved;
+static volatile uint32_t dma_fade_slot;
+static volatile uint32_t dma_running_slot;
+static volatile uint32_t dma_fade_epoch;
 static uint32_t dma_fade_in_total;
 static uint32_t dma_fade_in_remaining;
-static volatile int32_t dma_last_pcm_left;
-static volatile int32_t dma_last_pcm_right;
+static int32_t dma_tx_prepare_backup[SIZE_DMA_TX_BUF];
 DMA_TX_STRUCTURE dma_tx;
+
+typedef struct
+{
+    bool was_silence;
+    uint32_t total;
+    uint32_t remaining;
+} dma_fade_in_state_t;
 
 static void dma_tx_reset(void)
 {
+    dma_fade_epoch++;
     dma_tx.wp = 0;
     dma_tx.rp = 0;
     dma_tx.using = 0;
@@ -80,13 +97,14 @@ static void dma_tx_reset(void)
         dma_tx.data[i].tx_buf = dma_tx_buffers[i];
         dma_tx.data[i].tx_size = 0;
     }
-    memset(dma_silence, 0, sizeof(dma_silence));
+    memset(dma_fadeout_words, 0, sizeof(dma_fadeout_words));
     dma_was_silence = true;
     dma_fade_out_in_flight = false;
+    dma_fade_slot_reserved = false;
+    dma_fade_slot = 0u;
+    dma_running_slot = 0u;
     dma_fade_in_total = 0u;
     dma_fade_in_remaining = 0u;
-    dma_last_pcm_left = 0;
-    dma_last_pcm_right = 0;
 }
 
 volatile bool enable_output = false;
@@ -131,6 +149,60 @@ bool dma_tx_is_silent(void)
         !dma_running_pcm && dma_tx.using == 0;
 }
 
+static void __not_in_flash_func(dma_capture_fade_in_state)(dma_fade_in_state_t *fade)
+{
+    fade->was_silence = dma_was_silence;
+    fade->total = dma_fade_in_total;
+    fade->remaining = dma_fade_in_remaining;
+    if (fade->was_silence)
+    {
+        fade->total = (audio_state.freq * DMA_START_FADE_MS + 999u) / 1000u;
+        if (fade->total == 0u)
+            fade->total = 1u;
+        fade->remaining = fade->total;
+    }
+}
+
+static void __not_in_flash_func(dma_apply_fade_in)(int32_t *samples, uint32_t words,
+                                                    dma_fade_in_state_t *fade)
+{
+    const uint32_t frames = words / 2u;
+    fade->was_silence = false;
+    for (uint32_t frame = 0; frame < frames && fade->remaining != 0u; frame++)
+    {
+        const uint32_t numerator = fade->total - fade->remaining + 1u;
+        const uint32_t gain = audio_fade_gain_q16(numerator, fade->total);
+        samples[2u * frame] = audio_fade_apply_q16(samples[2u * frame], gain);
+        samples[2u * frame + 1u] = audio_fade_apply_q16(samples[2u * frame + 1u], gain);
+        fade->remaining--;
+    }
+}
+
+static void __not_in_flash_func(dma_prepare_fade_out)(uint32_t slot,
+                                                       const int32_t *samples,
+                                                       uint32_t words)
+{
+    uint32_t fade_frames = (audio_state.freq * DMA_EMPTY_FADE_MS + 999u) / 1000u;
+    if (fade_frames == 0u)
+        fade_frames = 1u;
+    if (fade_frames > DMA_EMPTY_FADE_MAX_FRAMES)
+        fade_frames = DMA_EMPTY_FADE_MAX_FRAMES;
+
+    const int32_t left = samples[words - 2u];
+    const int32_t right = samples[words - 1u];
+    uint32_t *fade = dma_fadeout_buffers[slot];
+    for (uint32_t frame = 0; frame < fade_frames; frame++)
+    {
+        const uint32_t numerator = fade_frames - frame - 1u;
+        const uint32_t gain = audio_fade_gain_q16(numerator, fade_frames);
+        fade[2u * frame] = (uint32_t)audio_fade_apply_q16(left, gain);
+        fade[2u * frame + 1u] = (uint32_t)audio_fade_apply_q16(right, gain);
+    }
+    memset(&fade[fade_frames * 2u], 0,
+           DMA_SILENCE_FRAMES * 2u * sizeof(fade[0]));
+    dma_fadeout_words[slot] = (fade_frames + DMA_SILENCE_FRAMES) * 2u;
+}
+
 static void __not_in_flash_func(dma_tx_schedule)(void)
 {
     if (dma_running || atomic_load_explicit(&dma_ahb_fault, memory_order_acquire) != 0u)
@@ -140,7 +212,7 @@ static void __not_in_flash_func(dma_tx_schedule)(void)
     uint32_t words;
     if (dma_tx_startup_silence_active() || dma_restart_in_progress)
     {
-        buffer = dma_silence;
+        buffer = dma_zero;
         words = DMA_SILENCE_FRAMES * 2u;
         dma_running_pcm = false;
     }
@@ -149,65 +221,29 @@ static void __not_in_flash_func(dma_tx_schedule)(void)
         const uint32_t rp = dma_tx.rp;
         buffer = dma_tx.data[rp].tx_buf;
         words = dma_tx.data[rp].tx_size;
+        dma_running_slot = rp;
         dma_tx.rp = (rp + 1u) % DEPTH_DMA_TX_BUFFER;
         dma_running_pcm = true;
 
-        int32_t *samples = (int32_t *)buffer;
-        const uint32_t frames = words / 2u;
-        if (dma_was_silence)
-        {
-            dma_fade_in_total = (audio_state.freq * DMA_START_FADE_MS + 999u) / 1000u;
-            if (dma_fade_in_total == 0u)
-                dma_fade_in_total = 1u;
-            dma_fade_in_remaining = dma_fade_in_total;
-            dma_was_silence = false;
-        }
-        for (uint32_t frame = 0; frame < frames && dma_fade_in_remaining != 0u; frame++)
-        {
-            const uint32_t numerator = dma_fade_in_total - dma_fade_in_remaining + 1u;
-            const uint32_t gain = audio_fade_gain_q16(numerator, dma_fade_in_total);
-            samples[2u * frame] = audio_fade_apply_q16(samples[2u * frame], gain);
-            samples[2u * frame + 1u] = audio_fade_apply_q16(samples[2u * frame + 1u], gain);
-            dma_fade_in_remaining--;
-        }
-        dma_last_pcm_left = samples[words - 2u];
-        dma_last_pcm_right = samples[words - 1u];
     }
     else
     {
-        buffer = dma_silence;
+        buffer = dma_zero;
         words = DMA_SILENCE_FRAMES * 2u;
         dma_running_pcm = false;
         if (!dma_was_silence)
         {
-            uint32_t fade_frames =
-                (audio_state.freq * DMA_EMPTY_FADE_MS + 999u) / 1000u;
-            if (fade_frames == 0u)
-                fade_frames = 1u;
-            if (fade_frames > DMA_EMPTY_FADE_MAX_FRAMES)
-                fade_frames = DMA_EMPTY_FADE_MAX_FRAMES;
-            for (uint32_t frame = 0; frame < fade_frames; frame++)
+            if (dma_fade_slot_reserved)
             {
-                const uint32_t numerator = fade_frames - frame - 1u;
-                const uint32_t gain = audio_fade_gain_q16(numerator, fade_frames);
-                dma_silence[2u * frame] =
-                    (uint32_t)audio_fade_apply_q16(dma_last_pcm_left, gain);
-                dma_silence[2u * frame + 1u] =
-                    (uint32_t)audio_fade_apply_q16(dma_last_pcm_right, gain);
+                buffer = dma_fadeout_buffers[dma_fade_slot];
+                words = dma_fadeout_words[dma_fade_slot];
             }
-            memset(&dma_silence[fade_frames * 2u], 0,
-                   DMA_SILENCE_FRAMES * 2u * sizeof(dma_silence[0]));
             // The trailing zero block lets the PIO drain the fade before a clock change.
-            words = (fade_frames + DMA_SILENCE_FRAMES) * 2u;
-            dma_fade_out_in_flight = true;
-            dma_last_pcm_left = 0;
-            dma_last_pcm_right = 0;
+            if (buffer != dma_zero)
+                dma_fade_out_in_flight = true;
             dma_was_silence = true;
             dma_fade_in_remaining = 0u;
-        }
-        else
-        {
-            memset(dma_silence, 0, DMA_SILENCE_FRAMES * 2u * sizeof(dma_silence[0]));
+            dma_fade_epoch++;
         }
     }
 
@@ -239,9 +275,19 @@ static void __not_in_flash_func(dma_tx_irq_handler)(void)
         dma_restart_clock_started = true;
     }
     if (dma_running_pcm)
+    {
         dma_tx.using--;
+        if (dma_tx.using == 0u)
+        {
+            dma_fade_slot = dma_running_slot;
+            dma_fade_slot_reserved = true;
+        }
+    }
     else if (dma_fade_out_in_flight)
+    {
         dma_fade_out_in_flight = false;
+        dma_fade_slot_reserved = false;
+    }
     dma_running = false;
     dma_tx_schedule();
 }
@@ -300,8 +346,9 @@ void init_i2s_interface(void)
     dma_channel_configure(dma_ch, &config,
                           &pio->txf[sm], dma_tx.data[0].tx_buf, 0, false);
     irq_set_exclusive_handler(DMA_IRQ_0, dma_tx_irq_handler);
-    dma_channel_set_irq0_enabled(dma_ch, true);
-    irq_set_enabled(DMA_IRQ_0, true);
+        irq_set_priority(DMA_IRQ_0, 0);
+        dma_channel_set_irq0_enabled(dma_ch, true);
+        irq_set_enabled(DMA_IRQ_0, true);
 
     const uint32_t irq_state = save_and_disable_interrupts();
     dma_tx_schedule();
@@ -471,7 +518,7 @@ void __not_in_flash_func(dma_tx_start)(void)
         return;
     }
 
-    while (dma_tx.using < SIZE_DMA_TX_BUF_STACK)
+    while (dma_tx.using + (dma_fade_slot_reserved ? 1u : 0u) < SIZE_DMA_TX_BUF_STACK)
     {
         const uint32_t irq_state = save_and_disable_interrupts();
         const usb_audio_state_t fetch_state = usb_audio_get_state();
@@ -490,7 +537,7 @@ void __not_in_flash_func(dma_tx_start)(void)
         if (frames > DMA_MAX_FRAMES)
             frames = DMA_MAX_FRAMES;
 
-        const uint32_t wp = dma_tx.wp;
+        uint32_t wp = dma_tx.wp;
         uint32_t *tx = dma_tx.data[wp].tx_buf;
         if (ringbuf_read_array_spinlock((int32_t *)tx, (uint32_t)frames * 2u, &buffer_audio) < 0)
         {
@@ -498,10 +545,41 @@ void __not_in_flash_func(dma_tx_start)(void)
             break;
         }
 
-        dma_tx.data[wp].tx_size = (uint32_t)frames * 2u;
-        dma_tx.wp = (wp + 1u) % DEPTH_DMA_TX_BUFFER;
-        dma_tx.using++;
+        const uint32_t words = (uint32_t)frames * 2u;
+        uint32_t fade_epoch = dma_fade_epoch;
+        dma_fade_in_state_t fade_state;
+        dma_capture_fade_in_state(&fade_state);
         restore_interrupts(irq_state);
+
+        memcpy(dma_tx_prepare_backup, tx, words * sizeof(tx[0]));
+        for (;;)
+        {
+            memcpy(tx, dma_tx_prepare_backup, words * sizeof(tx[0]));
+            dma_apply_fade_in((int32_t *)tx, words, &fade_state);
+            dma_prepare_fade_out(wp, (const int32_t *)tx, words);
+
+            const uint32_t publish_irq_state = save_and_disable_interrupts();
+            if (fade_epoch == dma_fade_epoch)
+            {
+                dma_was_silence = fade_state.was_silence;
+                dma_fade_in_total = fade_state.total;
+                dma_fade_in_remaining = fade_state.remaining;
+                dma_tx.data[wp].tx_size = words;
+                dma_tx.wp = (wp + 1u) % DEPTH_DMA_TX_BUFFER;
+                dma_tx.using++;
+                restore_interrupts(publish_irq_state);
+                break;
+            }
+
+            // The running DMA may have entered its fade-out while this block was
+            // being prepared. Restart from the raw PCM with the new fade state.
+            fade_epoch = dma_fade_epoch;
+            dma_capture_fade_in_state(&fade_state);
+            const uint32_t retry_wp = dma_tx.wp;
+            tx = dma_tx.data[retry_wp].tx_buf;
+            restore_interrupts(publish_irq_state);
+            wp = retry_wp;
+        }
     }
 
     const uint32_t irq_state = save_and_disable_interrupts();
@@ -546,8 +624,14 @@ void dma_stop_and_clear(void)
 
 void dma_tx_discard_pending(void)
 {
+    dma_fade_epoch++;
     dma_tx.wp = dma_tx.rp;
     dma_tx.using = (dma_running && dma_running_pcm) ? 1u : 0u;
+    if (!dma_running_pcm && !dma_fade_out_in_flight)
+    {
+        dma_was_silence = true;
+        dma_fade_in_remaining = 0u;
+    }
 }
 
 uint8_t dma_tx_recover_fault(void)

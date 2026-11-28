@@ -2,7 +2,7 @@
 
 [English](README_EN.md) | [日本語](README.md)
 
-**Current version: v2.5**
+**Current version: v2.7**
 
 ## Description
 
@@ -44,6 +44,14 @@ Display features such as the 11-band FFT analyzer and real-time level meters hav
 - Raspberry Pi Pico SDK v2.3.1
 - Toolchain 15_2_Rel1
 
+## DMA IRQ Shortening Measurement Status
+
+For normal playback, fade-in and fade-out generation has moved from the DMA completion IRQ into Core1 PCM preparation. Silence uses a dedicated zero buffer. Fade-out candidates are prepared for each PCM block, and their slots are reserved until the DMA transfer completes. CDC diagnostics and measurement features are retained in the related diagnostic project.
+
+The Level 3 (`USB_BRINGUP_LEVEL=3`) UAC2 measurement build completed successfully. The optional stream-close stop fade (`USB_AUDIO_ENABLE_STOP_FADE=ON`) remains in that project's IRQ to preserve its existing behavior; measure normal playback and stream-close behavior separately.
+
+UAC2 disassembly in this Pure Audio project reduced `dma_tx_schedule()` from 644 bytes / 212 instructions to 296 bytes / 88 instructions. UDIV / SMULL / UMULL counts fell from 2 / 4 / 2 to zero. This is a static comparison, not a runtime cycle or jitter measurement. Hardware checks passed for the 7-second startup silence, sample-rate switching, WASAPI exclusive playback, and shared playback.
+
 ---
 
 ## Design Goals
@@ -65,6 +73,18 @@ USB mute and unmute apply an approximately 5 ms linear gain ramp to incoming PCM
 ---
 
 ## Change History
+
+### V2.7
+
+- Changes the 11-band spectrum analyzer to show average power within each band and aligns the FFT and low-frequency Goertzel paths
+
+### V2.6
+
+- Moves normal-playback fade-in and fade-out generation from the DMA completion IRQ to Core1 PCM preparation, reducing DMA IRQ work
+- Separates the zero-output buffer and prepares fade-out candidates while preparing PCM blocks
+- Expands audio ring capacity from 4096 to 8192 stereo frames
+- UAC2 disassembly comparison reduced `dma_tx_schedule()` from 644 bytes / 212 instructions to 296 bytes / 88 instructions; this is not a runtime cycle or jitter measurement
+- Hardware checks passed for the 7-second startup silence, sample-rate switching, WASAPI exclusive playback, and shared playback
 
 ### V2.5
 
