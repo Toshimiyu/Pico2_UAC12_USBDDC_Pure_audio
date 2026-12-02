@@ -161,17 +161,17 @@ const char *text;
 } freq_label_t;   
 
 static const freq_label_t freq_labels[] = {
-{ 0,  "45"  },
-{ 1,  "90"  },
-{ 2,  "125" },
-{ 3,  "360" },
-{ 4,  "700" },
-{ 5,  "1k4" },
-{ 6,  "2k8" },
-{ 7,  "5k6" },
-{ 8,  "9k8" },
-{ 9,  "18k" },
-{ 10, "22k" }
+{ 0,  "63"   },
+{ 1,  "125"  },
+{ 2,  "250"  },
+{ 3,  "500"  },
+{ 4,  "1k"   },
+{ 5,  "2k"   },
+{ 6,  "4k"   },
+{ 7,  "8k"   },
+{ 8,  "12k"  },
+{ 9,  "16k"  },
+{ 10, "20k"  }
 };
 #define NUM_FREQ_LABELS (sizeof(freq_labels) / sizeof(freq_labels[0]))   
 
@@ -883,7 +883,7 @@ lcd_write_data(0x60); // Screen rotation.
 lcd_fill_color(COLOR_BG);
 }
 
-// Draw frequency labels (staggered layout).
+// Draw frequency labels in two staggered rows.
 static void draw_rta_labels(uint16_t x_start) {
 for (size_t i = 0; i < NUM_FREQ_LABELS; i++) {
 uint8_t idx = freq_labels[i].index;
@@ -953,7 +953,7 @@ lcd_draw_rect(lx, RTA_BAR_Y, RTA_BAR_W, RTA_BAR_H, COLOR_FRAME_L);
 lcd_draw_rect(rx, RTA_BAR_Y, RTA_BAR_W, RTA_BAR_H, COLOR_FRAME_R);
 }
 
-/* Draw frequency labels (invoke staggered layout). */
+/* Draw frequency labels in two staggered rows. */
 draw_rta_labels(RTA_L_X_START);
 draw_rta_labels(RTA_R_X_START);
 

@@ -83,25 +83,32 @@ static int8_t processing_index = -1;
 static uint8_t processing_rate; // rate tables latched at the start of a frame (left and right use the same)
 static uint8_t active_rate_index = 0;
 
-// Boundaries are the geometric means of adjacent centers, yielding 11 ISO 1/1-octave bands
-// centered at 63, 125, 250, 500, 1k, 2k, 4k, 8k, 12k, 16k, and 20k Hz.
+// ISO 266:1997 nominal center frequencies selected for the 11 display bands.
+static const float band_centers[SPECTRUM_BAND_COUNT] = {
+    63.0f, 125.0f, 250.0f, 500.0f, 1000.0f, 2000.0f,
+    4000.0f, 8000.0f, 12500.0f, 16000.0f, 20000.0f
+};
+
+// Interior band boundaries are geometric means; outer bounds extrapolate the end intervals.
 static const float band_edges[SPECTRUM_BAND_COUNT + 1] =
 {
-45.0f,    // Band 0  ( 63Hz) lower bound.
-88.0f,    // Band 1  (125Hz) lower bound / Band 0 upper bound.
-177.0f,   // Band 2  (250Hz) lower bound / Band 1 upper bound.
-354.0f,   // Band 3  (500Hz) lower bound / Band 2 upper bound.
-707.0f,   // Band 4  (  1kHz) lower bound / Band 3 upper bound.
-1414.0f,  // Band 5  (  2kHz) lower bound / Band 4 upper bound.
-2828.0f,  // Band 6  (  4kHz) lower bound / Band 5 upper bound.
-5657.0f,  // Band 7  (  8kHz) lower bound / Band 6 upper bound.
-9800.0f,  // Band 8  ( 12kHz) lower bound / Band 7 upper bound.
-13900.0f, // Band 9  ( 16kHz) lower bound / Band 8 upper bound.
-17900.0f, // Band 10 ( 20kHz) lower bound / Band 9 upper bound.
-22000.0f  // Band 10 ( 20kHz) upper bound.
+44.72f,    // Band 0 (63 Hz) lower bound.
+88.74f,
+176.78f,
+353.55f,
+707.11f,
+1414.21f,
+2828.43f,
+5656.85f,
+10000.0f,
+14142.14f,
+17888.54f,
+22360.68f  // Band 10 (20 kHz) upper bound.
 };
 
 // IEC 61672 A-weighting amplitude gain (approximately 1.0 at 1 kHz).
+static float band_a_weight_gain[SPECTRUM_BAND_COUNT];
+
 static float a_weight_gain(float f)
 {
 const float f2 = f * f;
@@ -155,7 +162,7 @@ for (uint16_t bin = 0; bin < FFT_BINS; ++bin) {
 
 // 2) Per-bin coefficient = normalization^2 x A-weighting^2 (x 1 / bin count when averaging).
 for (uint16_t bin = first_bin[rate]; bin < last_bin[rate]; ++bin) {
-    const float a = a_weight_gain((float)bin * bin_hz);
+    const float a = band_a_weight_gain[bin_band[rate][bin]];
     float gain = normalization * normalization * a * a;
 #if SPECTRUM_BAND_AVERAGE
 gain /= (float)counts[bin_band[rate][bin]];
@@ -169,13 +176,12 @@ for (uint8_t band = 0; band < SPECTRUM_BAND_COUNT; ++band) {
     fb_gain[rate][band] = 0.0f;
     if (counts[band] != 0) continue;
 
-    const float center = sqrtf(band_edges[band] * band_edges[band + 1]);
-    uint16_t bin = (uint16_t)(center / bin_hz + 0.5f);
+    uint16_t bin = (uint16_t)(band_centers[band] / bin_hz + 0.5f);
     if (bin < 1) bin = 1;
     if (bin >= FFT_BINS) bin = FFT_BINS - 1;
     /* Clamp the fallback bin to the valid FFT range. */
-    const float a = a_weight_gain(center);
     fb_bin[rate][band] = bin;
+    const float a = band_a_weight_gain[band];
     fb_gain[rate][band] = normalization * normalization * a * a;
 }
 }
@@ -193,6 +199,8 @@ for (uint32_t i = 0; i < FFT_LEN; ++i) {
 for (uint32_t i = 0; i < LOW_FFT_LEN; ++i)
     low_goertzel_window[i] = 0.5f - 0.5f * cosf(6.28318530718f * (float)i / (float)(LOW_FFT_LEN - 1));
 const float normalization = 2.0f / hann_sum;
+for (uint8_t band = 0; band < SPECTRUM_BAND_COUNT; ++band)
+    band_a_weight_gain[band] = a_weight_gain(band_centers[band]);
 for (uint8_t rate = 0; rate < SUPPORTED_RATE_COUNT; ++rate)
     build_rate_tables(rate, normalization);
 
@@ -245,10 +253,10 @@ if (low_goertzel_enabled) {
         uint8_t band = 0;
         while (band + 1 < LOW_BAND_COUNT && frequency >= band_edges[band + 1]) ++band;
         const float omega = 6.28318530718f * frequency / (float)sample_rate;
-        const float a = a_weight_gain(frequency);
+        low_goertzel_band[index] = band;
+        const float a = band_a_weight_gain[band];
         low_goertzel_coeff[index] = 2.0f * cosf(omega);
         low_goertzel_gain[index] = normalization_power * a * a;
-        low_goertzel_band[index] = band;
         low_goertzel_band_bin_count[band]++;
     }
 }

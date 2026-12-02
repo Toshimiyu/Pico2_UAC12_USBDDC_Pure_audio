@@ -2,7 +2,7 @@
 
 [English](README_EN.md) | [日本語](README.md)
 
-**Current version: v2.7**
+**Current version: v2.8**
 
 ## Description
 
@@ -73,6 +73,11 @@ USB mute and unmute apply an approximately 5 ms linear gain ramp to incoming PCM
 ---
 
 ## Change History
+
+### V2.8
+
+- Updates the 11 band center frequencies and boundaries, and applies A-weighting based on each band's center frequency
+- Abbreviates the 12.5 kHz label to "12k" on the display only and arranges labels in two rows
 
 ### V2.7
 
@@ -489,25 +494,27 @@ Display Device:
 
 - Pico Display Pack 2.0
 
-Frequency Bands:
+Band center frequencies:
 
-- 45Hz
-- 90Hz
+- 63Hz
 - 125Hz
-- 360Hz
-- 700Hz
-- 1.4kHz
-- 2.8kHz
-- 5.6kHz
-- 9.8kHz
-- 18kHz
-- 22kHz
+- 250Hz
+- 500Hz
+- 1kHz
+- 2kHz
+- 4kHz
+- 8kHz
+- 12.5kHz
+- 16kHz
+- 20kHz
+
+The display abbreviates 12.5 kHz to "12k"; the analysis center frequency remains 12.5 kHz. Labels are arranged in two rows.
 
 ### FFT Configuration
 
 - FFT_LEN = 2048
 - Window Function: Hann Window
-- Weighting: A-Weighting
+- Weighting: A-weighting based on each band's center frequency
 - RingBuffer Water-Level Monitoring
 - Feedback-Control Visualization
 
