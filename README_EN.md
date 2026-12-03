@@ -709,3 +709,7 @@ Copyright (c) 2026 Toshimiyu
 - RP2350 Documentation
 - PCM5100A Datasheet
 - With gratitude to ArqAlice (Pico2UltraHiResUSBDDC), whose work served as a reference
+
+## USB VID / PID
+
+The USB identifier is VID: `0x2E8A` / PID: `0xFEDE`. Formal PID allocation (registration) for this project has not been confirmed; these values are used provisionally. Before distribution, check [Raspberry Pi's PID allocation process](https://github.com/raspberrypi/usb-pid) and obtain the necessary allocation.
